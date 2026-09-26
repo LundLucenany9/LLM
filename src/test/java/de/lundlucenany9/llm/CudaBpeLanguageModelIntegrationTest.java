@@ -158,6 +158,11 @@ class CudaBpeLanguageModelIntegrationTest {
                         + afterCloseDeviceBytes + " bytes"
         );
         assertEquals(
+                0L,
+                afterCloseDeviceBytes,
+                "End-to-end generation left active CUDA tensor device memory"
+        );
+        assertEquals(
                 baselineDeviceBytes,
                 afterCloseDeviceBytes,
                 "End-to-end test leaked CUDA device memory"
