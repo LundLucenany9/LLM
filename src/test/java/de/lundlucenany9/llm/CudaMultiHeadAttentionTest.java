@@ -1,0 +1,9 @@
+package de.lundlucenany9.llm;
+import org.junit.jupiter.api.Test;
+import static org.junit.jupiter.api.Assertions.*;
+class CudaMultiHeadAttentionTest {
+ @Test void forwardMatchesCpu(){MultiHeadAttention cpu=new MultiHeadAttention(4,2);Tensor x=m(3,4,1,2,3,4,5,6,7,8,2,4,6,8);try(CudaMultiHeadAttention gpu=new CudaMultiHeadAttention(cpu);CudaTensor cx=new CudaTensor(x);CudaTensor y=gpu.forward(cx)){assertArrayEquals(flat(cpu.forward(x)),flat(y),1e-5f);}}
+ @Test void backwardMatchesCpu(){MultiHeadAttention cpu=new MultiHeadAttention(4,2);Tensor x=m(3,4,1,2,3,4,5,6,7,8,2,4,6,8),g=m(3,4,1,-2,3,-4,2,1,-3,4,-1,0,2,-2);Tensor expected=cpu.backward(x,g);Tensor[] expectedGradients=cpu.getParameterGradients();try(CudaMultiHeadAttention gpu=new CudaMultiHeadAttention(cpu);CudaTensor cx=new CudaTensor(x);CudaTensor cg=new CudaTensor(g);CudaTensor y=gpu.backward(cx,cg)){assertArrayEquals(flat(expected),flat(y),1e-4f);CudaTensor[] actualGradients=gpu.getParameterGradients();assertEquals(expectedGradients.length,actualGradients.length);for(int i=0;i<expectedGradients.length;i++)assertArrayEquals(flat(expectedGradients[i]),flat(actualGradients[i]),5e-4f);}}
+ @Test void causalMaskMatchesCpu(){try(CudaTensor mask=CudaMultiHeadAttention.createCausalMask(3)){assertArrayEquals(flat(MultiHeadAttention.createCausalMask(3)),flat(mask),0);}}
+ static Tensor m(int r,int c,float...v){Tensor t=new Tensor(r,c);for(int i=0;i<v.length;i++)t.setFlat(v[i],i);return t;} static float[] flat(Tensor t){float[]a=new float[t.size()];for(int i=0;i<a.length;i++)a[i]=t.getFlat(i);return a;} static float[] flat(CudaTensor t){return flat(t.toTensor());}
+}
