@@ -147,6 +147,7 @@ extern "C" __global__ void fused_cached_attention(
     unsigned outputOffset
 ){
     __shared__ float reduction[256];
+    __shared__ float weights[256];
     unsigned tid = threadIdx.x;
 
     float localMax = -INFINITY;
@@ -168,13 +169,21 @@ extern "C" __global__ void fused_cached_attention(
     }
 
     float maxScore = reduction[0];
-    float localSum = 0.0f;
+
+    // Compute every attention score exactly once and keep the
+    // unnormalized softmax weights in shared memory.
     for (unsigned i = tid; i < cacheLength; i += blockDim.x) {
         float dot = 0.0f;
         for (unsigned d = 0; d < headSize; d++) {
             dot += query[d] * keys[i * headSize + d];
         }
-        localSum += exp2f((dot * scale - maxScore) * 1.4426950216293335f);
+        weights[i] = exp2f((dot * scale - maxScore) * 1.4426950216293335f);
+    }
+    __syncthreads();
+
+    float localSum = 0.0f;
+    for (unsigned i = tid; i < cacheLength; i += blockDim.x) {
+        localSum += weights[i];
     }
     reduction[tid] = localSum;
     __syncthreads();
@@ -190,14 +199,247 @@ extern "C" __global__ void fused_cached_attention(
     for (unsigned d = tid; d < headSize; d += blockDim.x) {
         float weighted = 0.0f;
         for (unsigned i = 0; i < cacheLength; i++) {
-            float dot = 0.0f;
-            for (unsigned k = 0; k < headSize; k++) {
-                dot += query[k] * keys[i * headSize + k];
-            }
-            float weight = exp2f((dot * scale - maxScore) * 1.4426950216293335f) / sum;
-            weighted += weight * values[i * headSize + d];
+            weighted += (weights[i] / sum) * values[i * headSize + d];
         }
         output[outputOffset + d] = weighted;
+    }
+}
+
+extern "C" __global__ void fused_qkv_cached_attention(
+    unsigned cacheLength,
+    unsigned headSize,
+    unsigned embeddingSize,
+    unsigned headOffset,
+    float scale,
+    const float* qkv,
+    float* keys,
+    float* values,
+    float* output,
+    unsigned outputOffset
+){
+    __shared__ float reduction[256];
+    __shared__ float weights[256];
+    unsigned tid = threadIdx.x;
+
+    const unsigned queryBase = headOffset;
+    const unsigned keyBase = embeddingSize + headOffset;
+    const unsigned valueBase = 2 * embeddingSize + headOffset;
+
+    // Store the current token's K/V directly in the cache.
+    for (unsigned d = tid; d < headSize; d += blockDim.x) {
+        keys[(cacheLength - 1) * headSize + d] = qkv[keyBase + d];
+        values[(cacheLength - 1) * headSize + d] = qkv[valueBase + d];
+    }
+    __syncthreads();
+
+    float localMax = -INFINITY;
+    for (unsigned i = tid; i < cacheLength; i += blockDim.x) {
+        float dot = 0.0f;
+        for (unsigned d = 0; d < headSize; d++) {
+            dot += qkv[queryBase + d] * keys[i * headSize + d];
+        }
+        localMax = fmaxf(localMax, dot * scale);
+    }
+    reduction[tid] = localMax;
+    __syncthreads();
+
+    for (unsigned stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            reduction[tid] = fmaxf(reduction[tid], reduction[tid + stride]);
+        }
+        __syncthreads();
+    }
+
+    float maxScore = reduction[0];
+
+    for (unsigned i = tid; i < cacheLength; i += blockDim.x) {
+        float dot = 0.0f;
+        for (unsigned d = 0; d < headSize; d++) {
+            dot += qkv[queryBase + d] * keys[i * headSize + d];
+        }
+        weights[i] = exp2f((dot * scale - maxScore) * 1.4426950216293335f);
+    }
+    __syncthreads();
+
+    float localSum = 0.0f;
+    for (unsigned i = tid; i < cacheLength; i += blockDim.x) {
+        localSum += weights[i];
+    }
+    reduction[tid] = localSum;
+    __syncthreads();
+
+    for (unsigned stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            reduction[tid] += reduction[tid + stride];
+        }
+        __syncthreads();
+    }
+
+    float sum = reduction[0];
+    for (unsigned d = tid; d < headSize; d += blockDim.x) {
+        float weighted = 0.0f;
+        for (unsigned i = 0; i < cacheLength; i++) {
+            weighted += (weights[i] / sum) * values[i * headSize + d];
+        }
+        output[outputOffset + d] = weighted;
+    }
+}
+
+
+extern "C" __global__ void fused_qkv_cached_multihead_attention(
+    unsigned numHeads,
+    unsigned cacheLength,
+    unsigned headSize,
+    unsigned embeddingSize,
+    float scale,
+    const float* qkv,
+    float* keys,
+    float* values,
+    float* output
+){
+    __shared__ float reduction[256];
+    __shared__ float weights[256];
+
+    unsigned tid = threadIdx.x;
+    unsigned head = blockIdx.x;
+    if (head >= numHeads) return;
+
+    unsigned headOffset = head * headSize;
+    unsigned queryBase = headOffset;
+    unsigned keyBase = embeddingSize + headOffset;
+    unsigned valueBase = 2 * embeddingSize + headOffset;
+
+    float* headKeys = keys + head * cacheLength * headSize;
+    float* headValues = values + head * cacheLength * headSize;
+    unsigned outputOffset = headOffset;
+
+    for (unsigned d = tid; d < headSize; d += blockDim.x) {
+        headKeys[(cacheLength - 1) * headSize + d] = qkv[keyBase + d];
+        headValues[(cacheLength - 1) * headSize + d] = qkv[valueBase + d];
+    }
+    __syncthreads();
+
+    float localMax = -INFINITY;
+    for (unsigned i = tid; i < cacheLength; i += blockDim.x) {
+        float dot = 0.0f;
+        for (unsigned d = 0; d < headSize; d++) {
+            dot += qkv[queryBase + d] * headKeys[i * headSize + d];
+        }
+        localMax = fmaxf(localMax, dot * scale);
+    }
+
+    reduction[tid] = localMax;
+    __syncthreads();
+
+    for (unsigned stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            reduction[tid] = fmaxf(reduction[tid], reduction[tid + stride]);
+        }
+        __syncthreads();
+    }
+
+    float maxScore = reduction[0];
+
+    for (unsigned i = tid; i < cacheLength; i += blockDim.x) {
+        float dot = 0.0f;
+        for (unsigned d = 0; d < headSize; d++) {
+            dot += qkv[queryBase + d] * headKeys[i * headSize + d];
+        }
+        weights[i] = exp2f((dot * scale - maxScore) * 1.4426950216293335f);
+    }
+    __syncthreads();
+
+    float localSum = 0.0f;
+    for (unsigned i = tid; i < cacheLength; i += blockDim.x) {
+        localSum += weights[i];
+    }
+
+    reduction[tid] = localSum;
+    __syncthreads();
+
+    for (unsigned stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            reduction[tid] += reduction[tid + stride];
+        }
+        __syncthreads();
+    }
+
+    float sum = reduction[0];
+
+    for (unsigned d = tid; d < headSize; d += blockDim.x) {
+        float weighted = 0.0f;
+        for (unsigned i = 0; i < cacheLength; i++) {
+            weighted += (weights[i] / sum) * headValues[i * headSize + d];
+        }
+        output[outputOffset + d] = weighted;
+    }
+}
+
+
+extern "C" __global__ void layernorm_linear(
+    const float* input,
+    const float* gamma,
+    const float* beta,
+    const float* weights,
+    const float* bias,
+    float* output,
+    unsigned inputSize,
+    unsigned outputSize,
+    float epsilon
+){
+    __shared__ float reduction[256];
+    __shared__ float normalized[256];
+
+    unsigned tid = threadIdx.x;
+
+    // One block handles one generation row. Compute mean once.
+    float localSum = 0.0f;
+    for (unsigned i = tid; i < inputSize; i += blockDim.x) {
+        localSum += input[i];
+    }
+    reduction[tid] = localSum;
+    __syncthreads();
+
+    for (unsigned stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            reduction[tid] += reduction[tid + stride];
+        }
+        __syncthreads();
+    }
+
+    float mean = reduction[0] / (float) inputSize;
+
+    // Compute variance once using the same block reduction.
+    float localVariance = 0.0f;
+    for (unsigned i = tid; i < inputSize; i += blockDim.x) {
+        float d = input[i] - mean;
+        localVariance += d * d;
+    }
+    reduction[tid] = localVariance;
+    __syncthreads();
+
+    for (unsigned stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            reduction[tid] += reduction[tid + stride];
+        }
+        __syncthreads();
+    }
+
+    float invStd = rsqrtf(reduction[0] / (float) inputSize + epsilon);
+
+    // Materialize the normalized row once in shared memory. Every output
+    // thread then reuses it for its column of the linear projection.
+    for (unsigned i = tid; i < inputSize; i += blockDim.x) {
+        normalized[i] = (input[i] - mean) * invStd * gamma[i] + beta[i];
+    }
+    __syncthreads();
+
+    if (tid < outputSize) {
+        float sum = bias[tid];
+        for (unsigned i = 0; i < inputSize; i++) {
+            sum += normalized[i] * weights[i * outputSize + tid];
+        }
+        output[tid] = sum;
     }
 }
 
@@ -284,6 +526,17 @@ extern "C" __global__ void copy_rows(unsigned rows,unsigned cols,const float* sr
 }
 extern "C" __global__ void copy_row(unsigned cols,unsigned sourceRow,unsigned destinationRow,const float* src,float* dst){
     unsigned c=blockIdx.x*blockDim.x+threadIdx.x;if(c<cols)dst[destinationRow*cols+c]=src[sourceRow*cols+c];
+}
+extern "C" __global__ void copy_segment(unsigned count,unsigned sourceOffset,unsigned destinationOffset,const float* src,float* dst){
+    unsigned i=blockIdx.x*blockDim.x+threadIdx.x;if(i<count)dst[destinationOffset+i]=src[sourceOffset+i];
+}
+extern "C" __global__ void extract_columns(unsigned rows,unsigned sourceCols,unsigned count,unsigned sourceOffset,const float* src,float* dst){
+    unsigned i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=rows*count)return;
+    unsigned r=i/count,c=i%count;dst[i]=src[r*sourceCols+sourceOffset+c];
+}
+extern "C" __global__ void insert_columns(unsigned rows,unsigned destinationCols,unsigned count,unsigned destinationOffset,const float* src,float* dst){
+    unsigned i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=rows*count)return;
+    unsigned r=i/count,c=i%count;dst[r*destinationCols+destinationOffset+c]=src[i];
 }
 extern "C" __global__ void layernorm_forward(unsigned rows,unsigned cols,float eps,const float* input,const float* gamma,const float* beta,float* output){
     unsigned i=blockIdx.x*blockDim.x+threadIdx.x,n=rows*cols;if(i>=n)return;unsigned r=i/cols,c=i%cols;float mean=0;

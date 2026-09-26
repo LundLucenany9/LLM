@@ -4,18 +4,14 @@ public final class CudaMultiHeadAttention implements AutoCloseable {
     private final int embeddingSize;
     private final int numHeads;
     private final int headSize;
-    private final CudaLinear[] queryProjections;
-    private final CudaLinear[] keyProjections;
-    private final CudaLinear[] valueProjections;
+    private final CudaLinear qkvProjection;
     private final CudaLinear outputProjection;
 
     private CudaTensor cachedCausalMask;
     private int cachedCausalMaskLength;
-    private CudaTensor[] cachedKeys;
-    private CudaTensor[] cachedValues;
-    private CudaTensor[] cachedQueries;
-    private CudaTensor[] cachedProjectedKeys;
-    private CudaTensor[] cachedProjectedValues;
+    private CudaTensor cachedKeys;
+    private CudaTensor cachedValues;
+    private CudaTensor cachedQkv;
     private CudaTensor cachedConcatenated;
     private int cacheMaxSequenceLength;
     private boolean cacheActive;
@@ -37,24 +33,9 @@ public final class CudaMultiHeadAttention implements AutoCloseable {
         MultiHeadAttention source = new MultiHeadAttention(embeddingSize, numHeads);
         this.headSize = embeddingSize / numHeads;
 
-        queryProjections = new CudaLinear[numHeads];
-        keyProjections = new CudaLinear[numHeads];
-        valueProjections = new CudaLinear[numHeads];
-
-        for (int head = 0; head < numHeads; head++) {
-            queryProjections[head] = new CudaLinear(embeddingSize, headSize);
-            keyProjections[head] = new CudaLinear(embeddingSize, headSize);
-            valueProjections[head] = new CudaLinear(embeddingSize, headSize);
-        }
-
         Tensor[] parameters = source.getParameters();
-        int index = 0;
-        for (int head = 0; head < numHeads; head++) {
-            queryProjections[head] = createLinear(parameters[index++], parameters[index++]);
-            keyProjections[head] = createLinear(parameters[index++], parameters[index++]);
-            valueProjections[head] = createLinear(parameters[index++], parameters[index++]);
-        }
-        outputProjection = createLinear(parameters[index++], parameters[index++]);
+        qkvProjection = createQkvLinear(parameters, embeddingSize, numHeads);
+        outputProjection = createLinear(parameters[parameters.length - 2], parameters[parameters.length - 1]);
     }
 
     public CudaMultiHeadAttention(MultiHeadAttention source) {
@@ -70,20 +51,9 @@ public final class CudaMultiHeadAttention implements AutoCloseable {
             throw new IllegalArgumentException("Invalid MultiHeadAttention configuration");
         }
 
-        queryProjections = new CudaLinear[numHeads];
-        keyProjections = new CudaLinear[numHeads];
-        valueProjections = new CudaLinear[numHeads];
-
         Tensor[] parameters = source.getParameters();
-        int index = 0;
-
-        for (int head = 0; head < numHeads; head++) {
-            queryProjections[head] = createLinear(parameters[index++], parameters[index++]);
-            keyProjections[head] = createLinear(parameters[index++], parameters[index++]);
-            valueProjections[head] = createLinear(parameters[index++], parameters[index++]);
-        }
-
-        outputProjection = createLinear(parameters[index++], parameters[index++]);
+        qkvProjection = createQkvLinear(parameters, embeddingSize, numHeads);
+        outputProjection = createLinear(parameters[parameters.length - 2], parameters[parameters.length - 1]);
     }
 
     public CudaTensor forward(CudaTensor input) {
@@ -92,27 +62,32 @@ public final class CudaMultiHeadAttention implements AutoCloseable {
 
         int sequenceLength = input.shape(0);
         CudaTensor mask = causalMask(sequenceLength);
-        try (CudaTensor concatenated = CudaTensor.allocate(sequenceLength, embeddingSize)) {
+        try (CudaTensor qkv = qkvProjection.forward(input);
+             CudaTensor concatenated = CudaTensor.allocate(sequenceLength, embeddingSize)) {
 
             for (int head = 0; head < numHeads; head++) {
-                try (CudaTensor queries = queryProjections[head].forward(input);
-                     CudaTensor keys = keyProjections[head].forward(input);
-                     CudaTensor values = valueProjections[head].forward(input);
-                     CudaTensor keysTranspose = keys.transpose();
-                     CudaTensor scores = queries.matmul(keysTranspose);
-                     CudaTensor scaled = scores.multiply(1.0f / (float) Math.sqrt(headSize));
-                     CudaTensor masked = scaled.add(mask);
-                     CudaTensor attentionWeights = masked.softmax();
-                     CudaTensor headOutput = attentionWeights.matmul(values)) {
+                try (CudaTensor queries = CudaTensor.allocate(sequenceLength, headSize);
+                     CudaTensor keys = CudaTensor.allocate(sequenceLength, headSize);
+                     CudaTensor values = CudaTensor.allocate(sequenceLength, headSize)) {
+                    copyQkvHead(qkv, queries, head, 0, sequenceLength);
+                    copyQkvHead(qkv, keys, head, embeddingSize, sequenceLength);
+                    copyQkvHead(qkv, values, head, 2 * embeddingSize, sequenceLength);
 
-                    CudaKernels.copyHead(
-                            headOutput.rawDevicePointer(),
-                            concatenated.rawDevicePointer(),
-                            sequenceLength,
-                            headSize,
-                            embeddingSize,
-                            head * headSize
-                    );
+                    try (CudaTensor keysTranspose = keys.transpose();
+                         CudaTensor scores = queries.matmul(keysTranspose);
+                         CudaTensor scaled = scores.multiply(1.0f / (float) Math.sqrt(headSize));
+                         CudaTensor masked = scaled.add(mask);
+                         CudaTensor attentionWeights = masked.softmax();
+                         CudaTensor headOutput = attentionWeights.matmul(values)) {
+                        CudaKernels.copyHead(
+                                headOutput.rawDevicePointer(),
+                                concatenated.rawDevicePointer(),
+                                sequenceLength,
+                                headSize,
+                                embeddingSize,
+                                head * headSize
+                        );
+                    }
                 }
             }
 
@@ -126,21 +101,12 @@ public final class CudaMultiHeadAttention implements AutoCloseable {
             throw new IllegalArgumentException("Maximum sequence length must be greater than zero");
         }
         closeGenerationCache();
-        cachedKeys = new CudaTensor[numHeads];
-        cachedValues = new CudaTensor[numHeads];
-        cachedQueries = new CudaTensor[numHeads];
-        cachedProjectedKeys = new CudaTensor[numHeads];
-        cachedProjectedValues = new CudaTensor[numHeads];
+        cachedKeys = CudaTensor.allocate(numHeads * maxSequenceLength, headSize);
+        cachedValues = CudaTensor.allocate(numHeads * maxSequenceLength, headSize);
+        cachedQkv = CudaTensor.allocate(1, 3 * embeddingSize);
         cachedConcatenated = CudaTensor.allocate(1, embeddingSize);
-        for (int head = 0; head < numHeads; head++) {
-            cachedKeys[head] = CudaTensor.allocate(maxSequenceLength, headSize);
-            cachedValues[head] = CudaTensor.allocate(maxSequenceLength, headSize);
-            cachedQueries[head] = CudaTensor.allocate(1, headSize);
-            cachedProjectedKeys[head] = CudaTensor.allocate(1, headSize);
-            cachedProjectedValues[head] = CudaTensor.allocate(1, headSize);
-            CudaKernels.zero(cachedKeys[head].rawDevicePointer(), cachedKeys[head].size());
-            CudaKernels.zero(cachedValues[head].rawDevicePointer(), cachedValues[head].size());
-        }
+        CudaKernels.zero(cachedKeys.rawDevicePointer(), cachedKeys.size());
+        CudaKernels.zero(cachedValues.rawDevicePointer(), cachedValues.size());
         cacheMaxSequenceLength = maxSequenceLength;
         cacheActive = true;
     }
@@ -158,6 +124,19 @@ public final class CudaMultiHeadAttention implements AutoCloseable {
         }
     }
 
+    void forwardWithCacheFusedNorm(CudaTensor input, CudaLayerNorm norm, int position, CudaTensor output) {
+        ensureOpen();
+        validateCachedInput(input, position);
+        if (norm == null) throw new IllegalArgumentException("LayerNorm must not be null");
+        norm.forwardLinearInto(input, qkvProjection, cachedQkv);
+        CudaKernels.fusedQkvCachedMultiHeadAttention(
+                cachedQkv.rawDevicePointer(), cachedKeys.rawDevicePointer(), cachedValues.rawDevicePointer(),
+                cachedConcatenated.rawDevicePointer(), numHeads, position + 1, headSize, embeddingSize,
+                1.0f / (float) Math.sqrt(headSize)
+        );
+        outputProjection.forwardInto(cachedConcatenated, output);
+    }
+
     void forwardWithCacheInto(CudaTensor input, int position, CudaTensor output) {
         ensureOpen();
         validateCachedInput(input, position);
@@ -165,34 +144,19 @@ public final class CudaMultiHeadAttention implements AutoCloseable {
             throw new IllegalArgumentException("Output has incorrect shape");
         }
 
-        for (int head = 0; head < numHeads; head++) {
-            queryProjections[head].forwardInto(input, cachedQueries[head]);
-            keyProjections[head].forwardInto(input, cachedProjectedKeys[head]);
-            valueProjections[head].forwardInto(input, cachedProjectedValues[head]);
+        qkvProjection.forwardInto(input, cachedQkv);
 
-            CudaKernels.copyRow(
-                    cachedProjectedKeys[head].rawDevicePointer(),
-                    cachedKeys[head].rawDevicePointer(),
-                    headSize, 0, position
-            );
-            CudaKernels.copyRow(
-                    cachedProjectedValues[head].rawDevicePointer(),
-                    cachedValues[head].rawDevicePointer(),
-                    headSize, 0, position
-            );
-
-            int cacheLength = position + 1;
-            CudaKernels.fusedCachedAttention(
-                    cachedQueries[head].rawDevicePointer(),
-                    cachedKeys[head].rawDevicePointer(),
-                    cachedValues[head].rawDevicePointer(),
-                    cachedConcatenated.rawDevicePointer(),
-                    cacheLength,
-                    headSize,
-                    head * headSize,
-                    1.0f / (float) Math.sqrt(headSize)
-            );
-        }
+        CudaKernels.fusedQkvCachedMultiHeadAttention(
+                cachedQkv.rawDevicePointer(),
+                cachedKeys.rawDevicePointer(),
+                cachedValues.rawDevicePointer(),
+                cachedConcatenated.rawDevicePointer(),
+                numHeads,
+                position + 1,
+                headSize,
+                embeddingSize,
+                1.0f / (float) Math.sqrt(headSize)
+        );
 
         outputProjection.forwardInto(cachedConcatenated, output);
     }
@@ -208,8 +172,7 @@ public final class CudaMultiHeadAttention implements AutoCloseable {
         if (position < 0 || position >= cacheMaxSequenceLength) {
             throw new IllegalArgumentException("Generation position is outside the cache");
         }
-        if (cachedConcatenated == null || cachedQueries == null
-                || cachedProjectedKeys == null || cachedProjectedValues == null) {
+        if (cachedQkv == null || cachedConcatenated == null) {
             throw new IllegalStateException("Generation cache workspaces are not initialized");
         }
     }
@@ -221,28 +184,20 @@ public final class CudaMultiHeadAttention implements AutoCloseable {
 
     private void closeGenerationCache() {
         if (cachedKeys != null) {
-            for (CudaTensor tensor : cachedKeys) if (tensor != null) tensor.close();
+            cachedKeys.close();
         }
         if (cachedValues != null) {
-            for (CudaTensor tensor : cachedValues) if (tensor != null) tensor.close();
+            cachedValues.close();
         }
-        if (cachedQueries != null) {
-            for (CudaTensor tensor : cachedQueries) if (tensor != null) tensor.close();
-        }
-        if (cachedProjectedKeys != null) {
-            for (CudaTensor tensor : cachedProjectedKeys) if (tensor != null) tensor.close();
-        }
-        if (cachedProjectedValues != null) {
-            for (CudaTensor tensor : cachedProjectedValues) if (tensor != null) tensor.close();
+        if (cachedQkv != null) {
+            cachedQkv.close();
         }
         if (cachedConcatenated != null) {
             cachedConcatenated.close();
         }
         cachedKeys = null;
         cachedValues = null;
-        cachedQueries = null;
-        cachedProjectedKeys = null;
-        cachedProjectedValues = null;
+        cachedQkv = null;
         cachedConcatenated = null;
         cacheMaxSequenceLength = 0;
         cacheActive = false;
@@ -259,20 +214,26 @@ public final class CudaMultiHeadAttention implements AutoCloseable {
 
         int sequenceLength = input.shape(0);
         CudaTensor mask = causalMask(sequenceLength);
-        try (CudaTensor concatenated = CudaTensor.allocate(sequenceLength, embeddingSize)) {
+        try (CudaTensor qkv = qkvProjection.forward(input);
+             CudaTensor concatenated = CudaTensor.allocate(sequenceLength, embeddingSize)) {
 
             for (int head = 0; head < numHeads; head++) {
-                try (CudaTensor queries = queryProjections[head].forward(input);
-                     CudaTensor keys = keyProjections[head].forward(input);
-                     CudaTensor values = valueProjections[head].forward(input);
-                     CudaTensor keysTranspose = keys.transpose();
-                     CudaTensor scores = queries.matmul(keysTranspose);
-                     CudaTensor scaled = scores.multiply(1.0f / (float) Math.sqrt(headSize));
-                     CudaTensor masked = scaled.add(mask);
-                     CudaTensor weights = masked.softmax();
-                     CudaTensor headOutput = weights.matmul(values)) {
-                    CudaKernels.copyHead(headOutput.rawDevicePointer(), concatenated.rawDevicePointer(),
-                            sequenceLength, headSize, embeddingSize, head * headSize);
+                try (CudaTensor queries = CudaTensor.allocate(sequenceLength, headSize);
+                     CudaTensor keys = CudaTensor.allocate(sequenceLength, headSize);
+                     CudaTensor values = CudaTensor.allocate(sequenceLength, headSize)) {
+                    copyQkvHead(qkv, queries, head, 0, sequenceLength);
+                    copyQkvHead(qkv, keys, head, embeddingSize, sequenceLength);
+                    copyQkvHead(qkv, values, head, 2 * embeddingSize, sequenceLength);
+
+                    try (CudaTensor keysTranspose = keys.transpose();
+                         CudaTensor scores = queries.matmul(keysTranspose);
+                         CudaTensor scaled = scores.multiply(1.0f / (float) Math.sqrt(headSize));
+                         CudaTensor masked = scaled.add(mask);
+                         CudaTensor weights = masked.softmax();
+                         CudaTensor headOutput = weights.matmul(values)) {
+                        CudaKernels.copyHead(headOutput.rawDevicePointer(), concatenated.rawDevicePointer(),
+                                sequenceLength, headSize, embeddingSize, head * headSize);
+                    }
                 }
             }
 
@@ -281,44 +242,53 @@ public final class CudaMultiHeadAttention implements AutoCloseable {
 
                 CudaKernels.zero(inputGradient.rawDevicePointer(), inputGradient.size());
 
-                for (int head = 0; head < numHeads; head++) {
-                    try (CudaTensor queries = queryProjections[head].forward(input);
-                         CudaTensor keys = keyProjections[head].forward(input);
-                         CudaTensor values = valueProjections[head].forward(input);
-                         CudaTensor keysTranspose = keys.transpose();
-                         CudaTensor scores = queries.matmul(keysTranspose);
-                         CudaTensor scaled = scores.multiply(1.0f / (float) Math.sqrt(headSize));
-                         CudaTensor masked = scaled.add(mask);
-                         CudaTensor weights = masked.softmax();
-                         CudaTensor headOutputGradient = CudaTensor.allocate(sequenceLength, headSize)) {
+                try (CudaTensor qkvGradient = CudaTensor.allocate(sequenceLength, 3 * embeddingSize)) {
+                    CudaKernels.zero(qkvGradient.rawDevicePointer(), qkvGradient.size());
 
-                        CudaKernels.extractHead(concatenatedGradient.rawDevicePointer(),
-                                headOutputGradient.rawDevicePointer(), sequenceLength, headSize,
-                                embeddingSize, head * headSize);
+                    for (int head = 0; head < numHeads; head++) {
+                        try (CudaTensor queries = CudaTensor.allocate(sequenceLength, headSize);
+                             CudaTensor keys = CudaTensor.allocate(sequenceLength, headSize);
+                             CudaTensor values = CudaTensor.allocate(sequenceLength, headSize);
+                             CudaTensor headOutputGradient = CudaTensor.allocate(sequenceLength, headSize)) {
 
-                        try (CudaTensor weightsTranspose = weights.transpose();
-                             CudaTensor valuesTranspose = values.transpose();
-                             CudaTensor valueGradient = weightsTranspose.matmul(headOutputGradient);
-                             CudaTensor attentionWeightGradient = headOutputGradient.matmul(valuesTranspose);
-                             CudaTensor scoreGradient = CudaTensor.allocate(sequenceLength, sequenceLength)) {
+                            copyQkvHead(qkv, queries, head, 0, sequenceLength);
+                            copyQkvHead(qkv, keys, head, embeddingSize, sequenceLength);
+                            copyQkvHead(qkv, values, head, 2 * embeddingSize, sequenceLength);
 
-                            CudaKernels.softmaxBackward(weights.rawDevicePointer(),
-                                    attentionWeightGradient.rawDevicePointer(),
-                                    scoreGradient.rawDevicePointer(),
-                                    sequenceLength, sequenceLength);
-                            scoreGradient.scaleInPlace(1.0f / (float) Math.sqrt(headSize));
+                            CudaKernels.extractHead(concatenatedGradient.rawDevicePointer(),
+                                    headOutputGradient.rawDevicePointer(), sequenceLength, headSize,
+                                    embeddingSize, head * headSize);
 
-                            try (CudaTensor scoreGradientTranspose = scoreGradient.transpose();
-                                 CudaTensor queryGradient = scoreGradient.matmul(keys);
-                                 CudaTensor keyGradient = scoreGradientTranspose.matmul(queries);
-                                 CudaTensor headInputGradient = queryProjections[head].backward(input, queryGradient);
-                                 CudaTensor keyInputGradient = keyProjections[head].backward(input, keyGradient);
-                                 CudaTensor valueInputGradient = valueProjections[head].backward(input, valueGradient)) {
-                                inputGradient.addInPlace(headInputGradient);
-                                inputGradient.addInPlace(keyInputGradient);
-                                inputGradient.addInPlace(valueInputGradient);
+                            try (CudaTensor keysTranspose = keys.transpose();
+                                 CudaTensor valuesTranspose = values.transpose();
+                                 CudaTensor scores = queries.matmul(keysTranspose);
+                                 CudaTensor scaled = scores.multiply(1.0f / (float) Math.sqrt(headSize));
+                                 CudaTensor masked = scaled.add(mask);
+                                 CudaTensor weights = masked.softmax();
+                                 CudaTensor weightsTranspose = weights.transpose();
+                                 CudaTensor valueGradient = weightsTranspose.matmul(headOutputGradient);
+                                 CudaTensor attentionWeightGradient = headOutputGradient.matmul(valuesTranspose);
+                                 CudaTensor scoreGradient = CudaTensor.allocate(sequenceLength, sequenceLength)) {
+
+                                CudaKernels.softmaxBackward(weights.rawDevicePointer(),
+                                        attentionWeightGradient.rawDevicePointer(),
+                                        scoreGradient.rawDevicePointer(),
+                                        sequenceLength, sequenceLength);
+                                scoreGradient.scaleInPlace(1.0f / (float) Math.sqrt(headSize));
+
+                                try (CudaTensor scoreGradientTranspose = scoreGradient.transpose();
+                                     CudaTensor queryGradient = scoreGradient.matmul(keys);
+                                     CudaTensor keyGradient = scoreGradientTranspose.matmul(queries)) {
+                                    insertQkvGradient(queryGradient, qkvGradient, head, 0, sequenceLength);
+                                    insertQkvGradient(keyGradient, qkvGradient, head, embeddingSize, sequenceLength);
+                                    insertQkvGradient(valueGradient, qkvGradient, head, 2 * embeddingSize, sequenceLength);
+                                }
                             }
                         }
+                    }
+
+                    try (CudaTensor qkvInputGradient = qkvProjection.backward(input, qkvGradient)) {
+                        inputGradient.addInPlace(qkvInputGradient);
                     }
                 }
 
@@ -336,43 +306,29 @@ public final class CudaMultiHeadAttention implements AutoCloseable {
 
     public CudaTensor[] getParameters() {
         ensureOpen();
-        CudaTensor[] parameters = new CudaTensor[numHeads * 6 + 2];
-        int index = 0;
-        for (int head = 0; head < numHeads; head++) {
-            parameters[index++] = queryProjections[head].getWeights();
-            parameters[index++] = queryProjections[head].getBias();
-            parameters[index++] = keyProjections[head].getWeights();
-            parameters[index++] = keyProjections[head].getBias();
-            parameters[index++] = valueProjections[head].getWeights();
-            parameters[index++] = valueProjections[head].getBias();
-        }
-        parameters[index++] = outputProjection.getWeights();
-        parameters[index] = outputProjection.getBias();
-        return parameters;
+        return new CudaTensor[]{
+                qkvProjection.getWeights(),
+                qkvProjection.getBias(),
+                outputProjection.getWeights(),
+                outputProjection.getBias()
+        };
     }
 
     public CudaTensor[] getParameterGradients() {
         ensureOpen();
-        CudaTensor[] gradients = new CudaTensor[numHeads * 6 + 2];
-        int index = 0;
-        for (int head = 0; head < numHeads; head++) {
-            for (CudaTensor gradient : queryProjections[head].getParameterGradients()) gradients[index++] = gradient;
-            for (CudaTensor gradient : keyProjections[head].getParameterGradients()) gradients[index++] = gradient;
-            for (CudaTensor gradient : valueProjections[head].getParameterGradients()) gradients[index++] = gradient;
-        }
-        for (CudaTensor gradient : outputProjection.getParameterGradients()) gradients[index++] = gradient;
-        return gradients;
+        CudaTensor[] qkvGradients = qkvProjection.getParameterGradients();
+        CudaTensor[] outputGradients = outputProjection.getParameterGradients();
+        return new CudaTensor[]{
+                qkvGradients[0], qkvGradients[1],
+                outputGradients[0], outputGradients[1]
+        };
     }
 
     @Override
     public void close() {
         if (closed) return;
         closed = true;
-        for (int head = 0; head < numHeads; head++) {
-            queryProjections[head].close();
-            keyProjections[head].close();
-            valueProjections[head].close();
-        }
+        qkvProjection.close();
         outputProjection.close();
         closeGenerationCache();
         if (cachedCausalMask != null) {
@@ -389,6 +345,64 @@ public final class CudaMultiHeadAttention implements AutoCloseable {
             cachedCausalMaskLength = sequenceLength;
         }
         return cachedCausalMask;
+    }
+
+    private static CudaLinear createQkvLinear(Tensor[] parameters, int embeddingSize, int numHeads) {
+        int headSize = embeddingSize / numHeads;
+        Tensor qkvWeights = new Tensor(embeddingSize, 3 * embeddingSize);
+        Tensor qkvBias = new Tensor(3 * embeddingSize);
+
+        int index = 0;
+        for (int head = 0; head < numHeads; head++) {
+            Tensor queryWeights = parameters[index++];
+            Tensor queryBias = parameters[index++];
+            Tensor keyWeights = parameters[index++];
+            Tensor keyBias = parameters[index++];
+            Tensor valueWeights = parameters[index++];
+            Tensor valueBias = parameters[index++];
+
+            int queryOffset = head * headSize;
+            int keyOffset = embeddingSize + queryOffset;
+            int valueOffset = 2 * embeddingSize + queryOffset;
+
+            for (int row = 0; row < embeddingSize; row++) {
+                for (int column = 0; column < headSize; column++) {
+                    qkvWeights.set(queryWeights.get(row, column), row, queryOffset + column);
+                    qkvWeights.set(keyWeights.get(row, column), row, keyOffset + column);
+                    qkvWeights.set(valueWeights.get(row, column), row, valueOffset + column);
+                }
+            }
+
+            for (int column = 0; column < headSize; column++) {
+                qkvBias.set(queryBias.get(column), queryOffset + column);
+                qkvBias.set(keyBias.get(column), keyOffset + column);
+                qkvBias.set(valueBias.get(column), valueOffset + column);
+            }
+        }
+
+        return createLinear(qkvWeights, qkvBias);
+    }
+
+    private void copyQkvHead(CudaTensor qkv, CudaTensor destination, int head, int sectionOffset, int rows) {
+        CudaKernels.extractColumns(
+                qkv.rawDevicePointer(),
+                destination.rawDevicePointer(),
+                rows,
+                3 * embeddingSize,
+                headSize,
+                sectionOffset + head * headSize
+        );
+    }
+
+    private void insertQkvGradient(CudaTensor source, CudaTensor qkvGradient, int head, int sectionOffset, int rows) {
+        CudaKernels.insertColumns(
+                source.rawDevicePointer(),
+                qkvGradient.rawDevicePointer(),
+                rows,
+                3 * embeddingSize,
+                headSize,
+                sectionOffset + head * headSize
+        );
     }
 
     private static CudaLinear createLinear(Tensor weights, Tensor bias) {

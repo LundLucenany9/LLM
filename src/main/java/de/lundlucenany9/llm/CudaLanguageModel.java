@@ -164,6 +164,49 @@ public final class CudaLanguageModel implements AutoCloseable {
         languageModelHead.forwardInto(hidden, logits);
     }
 
+    long[] profileGenerationToken(jcuda.driver.CUdeviceptr tokenId, int position) {
+        ensureOpen();
+        if (tokenId == null) {
+            throw new IllegalArgumentException("Token device pointer must not be null");
+        }
+        if (position < 0 || position >= maxSequenceLength) {
+            throw new IllegalArgumentException("Generation position is outside the maximum sequence length");
+        }
+        if (generationEmbedding == null || generationPositioned == null) {
+            throw new IllegalStateException("Generation cache is not initialized");
+        }
+
+        long[] timings = new long[3 + transformerBlocks.length * 6];
+        int index = 0;
+        long start;
+
+        start = System.nanoTime();
+        embedding.forwardDeviceInto(tokenId, 1, generationEmbedding);
+        CudaKernels.synchronize();
+        timings[index++] = System.nanoTime() - start;
+
+        start = System.nanoTime();
+        positionalEncoding.forwardAtInto(generationEmbedding, position, generationPositioned);
+        CudaKernels.synchronize();
+        timings[index++] = System.nanoTime() - start;
+
+        CudaTensor hidden = generationPositioned;
+        for (CudaTransformerBlock block : transformerBlocks) {
+            long[] blockTimings = block.profileGenerationForward(hidden, position);
+            System.arraycopy(blockTimings, 0, timings, index, blockTimings.length);
+            index += blockTimings.length;
+            hidden = block.generationOutput();
+        }
+
+        start = System.nanoTime();
+        try (CudaTensor profileLogits = CudaTensor.allocate(1, vocabularySize)) {
+            languageModelHead.forwardInto(hidden, profileLogits);
+            CudaKernels.synchronize();
+        }
+        timings[index] = System.nanoTime() - start;
+        return timings;
+    }
+
     public CudaTensor backward(int[] tokenIds, CudaTensor outputGradient) {
         ensureOpen();
         validateTokenIds(tokenIds);

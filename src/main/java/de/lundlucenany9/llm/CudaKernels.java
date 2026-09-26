@@ -11,15 +11,20 @@ import java.io.InputStream;
 final class CudaKernels {
     private static CUmodule module;
     private static boolean asynchronous;
-    private static CUfunction argmaxFunction, transposeFunction, softmaxFunction, softmaxBackwardFunction, fusedCachedAttentionFunction;
+    private static CUfunction argmaxFunction, transposeFunction, softmaxFunction, softmaxBackwardFunction, fusedCachedAttentionFunction, fusedQkvCachedAttentionFunction, fusedQkvCachedMultiHeadAttentionFunction;
     private static CUfunction sampleLogitsFunction;
     private static CUfunction addBiasFunction, sumColumnsFunction, sumRowsFunction, copyHeadFunction, extractHeadFunction;
     private static CUfunction scaleFunction, binaryFunction, unaryFunction, geluForwardFunction, geluBackwardFunction;
-    private static CUfunction zeroFunction, embeddingGatherFunction, embeddingScatterAddFunction, copyRowsFunction, copyRowFunction;
-    private static CUfunction layerNormForwardFunction, layerNormBackwardFunction, layerNormParamGradFunction;
+    private static CUfunction zeroFunction, embeddingGatherFunction, embeddingScatterAddFunction, copyRowsFunction, copyRowFunction, copySegmentFunction, extractColumnsFunction, insertColumnsFunction;
+    private static CUfunction layerNormForwardFunction, layerNormBackwardFunction, layerNormParamGradFunction, layerNormLinearFunction;
     private static CUfunction crossEntropyForwardFunction, crossEntropyBackwardFunction, adamStepFunction;
 
     private CudaKernels() {}
+
+    static synchronized void synchronize() {
+        CudaContext.get();
+        JCudaDriver.cuCtxSynchronize();
+    }
 
     static synchronized void argmaxToDevice(CUdeviceptr input, CUdeviceptr output, int rows, int columns) {
         ensureLoaded();
@@ -59,6 +64,61 @@ final class CudaKernels {
                 Pointer.to(output)
         );
     }
+    static synchronized void fusedQkvCachedAttention(
+            CUdeviceptr qkv,
+            CUdeviceptr keys,
+            CUdeviceptr values,
+            CUdeviceptr output,
+            int cacheLength,
+            int headSize,
+            int embeddingSize,
+            int headOffset,
+            int outputOffset,
+            float scale
+    ) {
+        ensureLoaded();
+        launchSingleBlock(
+                fusedQkvCachedAttentionFunction,
+                Pointer.to(new int[]{cacheLength}),
+                Pointer.to(new int[]{headSize}),
+                Pointer.to(new int[]{embeddingSize}),
+                Pointer.to(new int[]{headOffset}),
+                Pointer.to(new float[]{scale}),
+                Pointer.to(qkv),
+                Pointer.to(keys),
+                Pointer.to(values),
+                Pointer.to(output),
+                Pointer.to(new int[]{outputOffset})
+        );
+    }
+
+    static synchronized void fusedQkvCachedMultiHeadAttention(
+            CUdeviceptr qkv,
+            CUdeviceptr keys,
+            CUdeviceptr values,
+            CUdeviceptr output,
+            int numHeads,
+            int cacheLength,
+            int headSize,
+            int embeddingSize,
+            float scale
+    ) {
+        ensureLoaded();
+        launchGrid(
+                fusedQkvCachedMultiHeadAttentionFunction,
+                numHeads,
+                Pointer.to(new int[]{numHeads}),
+                Pointer.to(new int[]{cacheLength}),
+                Pointer.to(new int[]{headSize}),
+                Pointer.to(new int[]{embeddingSize}),
+                Pointer.to(new float[]{scale}),
+                Pointer.to(qkv),
+                Pointer.to(keys),
+                Pointer.to(values),
+                Pointer.to(output)
+        );
+    }
+
     static synchronized void fusedCachedAttention(
             CUdeviceptr query,
             CUdeviceptr keys,
@@ -141,12 +201,42 @@ final class CudaKernels {
     static synchronized void copyRow(CUdeviceptr src, CUdeviceptr dst, int cols, int sourceRow, int destinationRow) {
         ensureLoaded(); launch(copyRowFunction, cols, Pointer.to(new int[]{cols}), Pointer.to(new int[]{sourceRow}), Pointer.to(new int[]{destinationRow}), Pointer.to(src), Pointer.to(dst));
     }
+
+    static synchronized void copySegment(CUdeviceptr src, CUdeviceptr dst, int count, int sourceOffset, int destinationOffset) {
+        ensureLoaded(); launch(copySegmentFunction, count, Pointer.to(new int[]{count}), Pointer.to(new int[]{sourceOffset}), Pointer.to(new int[]{destinationOffset}), Pointer.to(src), Pointer.to(dst));
+    }
+
+    static synchronized void extractColumns(CUdeviceptr src, CUdeviceptr dst, int rows, int sourceCols, int count, int sourceOffset) {
+        ensureLoaded(); launch(extractColumnsFunction, rows * count,
+                Pointer.to(new int[]{rows}), Pointer.to(new int[]{sourceCols}), Pointer.to(new int[]{count}),
+                Pointer.to(new int[]{sourceOffset}), Pointer.to(src), Pointer.to(dst));
+    }
+
+    static synchronized void insertColumns(CUdeviceptr src, CUdeviceptr dst, int rows, int destinationCols, int count, int destinationOffset) {
+        ensureLoaded(); launch(insertColumnsFunction, rows * count,
+                Pointer.to(new int[]{rows}), Pointer.to(new int[]{destinationCols}), Pointer.to(new int[]{count}),
+                Pointer.to(new int[]{destinationOffset}), Pointer.to(src), Pointer.to(dst));
+    }
     static synchronized void embeddingGather(CUdeviceptr ids, CUdeviceptr weights, CUdeviceptr output, int tokens, int dim) {
         ensureLoaded(); launch(embeddingGatherFunction, tokens * dim, Pointer.to(new int[]{tokens}), Pointer.to(new int[]{dim}), Pointer.to(ids), Pointer.to(weights), Pointer.to(output));
     }
     static synchronized void embeddingScatterAdd(CUdeviceptr ids, CUdeviceptr gradient, CUdeviceptr output, int tokens, int dim, int vocab) {
         ensureLoaded(); launch(embeddingScatterAddFunction, vocab * dim, Pointer.to(new int[]{tokens}), Pointer.to(new int[]{dim}), Pointer.to(new int[]{vocab}), Pointer.to(ids), Pointer.to(gradient), Pointer.to(output));
     }
+
+    static synchronized void layerNormLinear(CUdeviceptr input, CUdeviceptr gamma, CUdeviceptr beta,
+                                               CUdeviceptr weights, CUdeviceptr bias, CUdeviceptr output,
+                                               int inputSize, int outputSize, float epsilon) {
+        ensureLoaded();
+        if (outputSize > 256) {
+            throw new IllegalArgumentException("Fused LayerNorm/Linear currently supports at most 256 output features");
+        }
+        launchSingleBlock(layerNormLinearFunction,
+                Pointer.to(input), Pointer.to(gamma), Pointer.to(beta),
+                Pointer.to(weights), Pointer.to(bias), Pointer.to(output),
+                Pointer.to(new int[]{inputSize}), Pointer.to(new int[]{outputSize}), Pointer.to(new float[]{epsilon}));
+    }
+
     static synchronized void layerNormForward(CUdeviceptr input, CUdeviceptr gamma, CUdeviceptr beta, CUdeviceptr output, int rows, int cols, float epsilon) {
         ensureLoaded(); launch(layerNormForwardFunction, rows * cols, Pointer.to(new int[]{rows}), Pointer.to(new int[]{cols}), Pointer.to(new float[]{epsilon}), Pointer.to(input), Pointer.to(gamma), Pointer.to(beta), Pointer.to(output));
     }
@@ -203,6 +293,14 @@ final class CudaKernels {
         }
     }
 
+    private static void launchGrid(CUfunction function, int gridSize, Pointer... parameters) {
+        CudaContext.get();
+        JCudaDriver.cuLaunchKernel(function, gridSize, 1, 1, 256, 1, 1, 0, null, Pointer.to(parameters), null);
+        if (!asynchronous) {
+            JCudaDriver.cuCtxSynchronize();
+        }
+    }
+
     private static void launchSingleBlock(CUfunction function, Pointer... parameters) {
         CudaContext.get();
         JCudaDriver.cuLaunchKernel(function, 1, 1, 1, 256, 1, 1, 0, null, Pointer.to(parameters), null);
@@ -225,6 +323,8 @@ final class CudaKernels {
         sampleLogitsFunction = getFunction("sample_logits");
         argmaxFunction = getFunction("argmax_rows");
         fusedCachedAttentionFunction = getFunction("fused_cached_attention");
+        fusedQkvCachedAttentionFunction = getFunction("fused_qkv_cached_attention");
+        fusedQkvCachedMultiHeadAttentionFunction = getFunction("fused_qkv_cached_multihead_attention");
         transposeFunction = getFunction("transpose");
         softmaxFunction = getFunction("softmax_rows");
         softmaxBackwardFunction = getFunction("softmax_backward");
@@ -243,7 +343,11 @@ final class CudaKernels {
         embeddingScatterAddFunction = getFunction("embedding_scatter_add");
         copyRowsFunction = getFunction("copy_rows");
         copyRowFunction = getFunction("copy_row");
+        copySegmentFunction = getFunction("copy_segment");
+        extractColumnsFunction = getFunction("extract_columns");
+        insertColumnsFunction = getFunction("insert_columns");
         layerNormForwardFunction = getFunction("layernorm_forward");
+        layerNormLinearFunction = getFunction("layernorm_linear");
         layerNormBackwardFunction = getFunction("layernorm_backward");
         layerNormParamGradFunction = getFunction("layernorm_param_grad");
         crossEntropyForwardFunction = getFunction("cross_entropy_forward");

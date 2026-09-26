@@ -55,6 +55,21 @@ public final class CudaLayerNorm implements AutoCloseable {
         CudaKernels.layerNormForward(input.rawDevicePointer(), gamma.rawDevicePointer(), beta.rawDevicePointer(), output.rawDevicePointer(), input.shape(0), size, epsilon);
     }
 
+
+    void forwardLinearInto(CudaTensor input, CudaLinear linear, CudaTensor output) {
+        ensureOpen();
+        validateInput(input);
+        if (linear == null || output == null || output.rank() != 2 || output.shape(0) != 1
+                || output.shape(1) != linear.getWeights().shape(1)) {
+            throw new IllegalArgumentException("Invalid fused LayerNorm/Linear arguments");
+        }
+        CudaKernels.layerNormLinear(
+                input.rawDevicePointer(), gamma.rawDevicePointer(), beta.rawDevicePointer(),
+                linear.getWeights().rawDevicePointer(), linear.getBias().rawDevicePointer(),
+                output.rawDevicePointer(), size, linear.getWeights().shape(1), epsilon
+        );
+    }
+
     public CudaTensor backward(CudaTensor input, CudaTensor outputGradient) {
         ensureOpen();
         validateInput(input);

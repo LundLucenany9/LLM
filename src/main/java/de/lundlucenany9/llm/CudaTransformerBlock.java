@@ -93,6 +93,47 @@ public final class CudaTransformerBlock implements AutoCloseable {
         }
     }
 
+    long[] profileGenerationForward(CudaTensor input, int position) {
+        ensureOpen();
+        validateInput(input);
+        if (input.shape(0) != 1) throw new IllegalArgumentException("Cached transformer block requires exactly one input row");
+        if (cachedNormalizedInput == null) throw new IllegalStateException("Generation cache workspaces are not initialized");
+
+        long[] nanos = new long[6];
+        long start;
+        start = System.nanoTime();
+        attentionNorm.forwardInto(input, cachedNormalizedInput);
+        CudaKernels.synchronize();
+        nanos[0] = System.nanoTime() - start;
+
+        start = System.nanoTime();
+        attention.forwardWithCacheInto(cachedNormalizedInput, position, cachedAttentionOutput);
+        CudaKernels.synchronize();
+        nanos[1] = System.nanoTime() - start;
+
+        start = System.nanoTime();
+        cachedAfterAttention.copyFrom(input);
+        cachedAfterAttention.addInPlace(cachedAttentionOutput);
+        CudaKernels.synchronize();
+        nanos[2] = System.nanoTime() - start;
+
+        start = System.nanoTime();
+        feedForwardNorm.forwardInto(cachedAfterAttention, cachedNormalizedAttention);
+        CudaKernels.synchronize();
+        nanos[3] = System.nanoTime() - start;
+
+        start = System.nanoTime();
+        feedForward.forwardInto(cachedNormalizedAttention, cachedFeedForwardOutput, cachedFeedForwardHidden, cachedFeedForwardActivated);
+        CudaKernels.synchronize();
+        nanos[4] = System.nanoTime() - start;
+
+        start = System.nanoTime();
+        cachedAfterAttention.addInPlace(cachedFeedForwardOutput);
+        CudaKernels.synchronize();
+        nanos[5] = System.nanoTime() - start;
+        return nanos;
+    }
+
     public CudaTensor forwardWithCacheOptimized(CudaTensor input, int position) {
         forwardWithCacheOptimizedInPlace(input, position);
         return cachedAfterAttention.copy();
@@ -103,8 +144,7 @@ public final class CudaTransformerBlock implements AutoCloseable {
         validateInput(input);
         if (input.shape(0) != 1) throw new IllegalArgumentException("Cached transformer block requires exactly one input row");
         if (cachedNormalizedInput == null) throw new IllegalStateException("Generation cache workspaces are not initialized");
-        attentionNorm.forwardInto(input, cachedNormalizedInput);
-        attention.forwardWithCacheInto(cachedNormalizedInput, position, cachedAttentionOutput);
+        attention.forwardWithCacheFusedNorm(input, attentionNorm, position, cachedAttentionOutput);
         cachedAfterAttention.copyFrom(input);
         cachedAfterAttention.addInPlace(cachedAttentionOutput);
         feedForwardNorm.forwardInto(cachedAfterAttention, cachedNormalizedAttention);
