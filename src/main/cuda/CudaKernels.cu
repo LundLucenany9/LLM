@@ -1,3 +1,206 @@
+extern "C" __global__ void sample_logits(
+    unsigned cols,
+    float temperature,
+    unsigned topK,
+    float topP,
+    unsigned long long seed,
+    unsigned long long counter,
+    const float* logits,
+    float* weights,
+    int* selected,
+    int* output
+) {
+    if (blockIdx.x != 0) return;
+
+    __shared__ float reductionValue[256];
+    __shared__ unsigned reductionIndex[256];
+    unsigned tid = threadIdx.x;
+
+    float localMax = -INFINITY;
+    for (unsigned i = tid; i < cols; i += blockDim.x) {
+        localMax = fmaxf(localMax, logits[i]);
+    }
+    reductionValue[tid] = localMax;
+    reductionIndex[tid] = tid;
+    __syncthreads();
+
+    for (unsigned stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            float other = reductionValue[tid + stride];
+            if (other > reductionValue[tid]) {
+                reductionValue[tid] = other;
+                reductionIndex[tid] = reductionIndex[tid + stride];
+            }
+        }
+        __syncthreads();
+    }
+
+    float maxLogit = reductionValue[0];
+    float localSum = 0.0f;
+    for (unsigned i = tid; i < cols; i += blockDim.x) {
+        float weight = exp2f((logits[i] - maxLogit) / temperature * 1.4426950216293335f);
+        weights[i] = weight;
+        localSum += weight;
+    }
+
+    reductionValue[tid] = localSum;
+    __syncthreads();
+
+    for (unsigned stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            reductionValue[tid] += reductionValue[tid + stride];
+        }
+        __syncthreads();
+    }
+
+    float sum = reductionValue[0];
+    if (!(sum > 0.0f) || !isfinite(sum)) {
+        if (tid == 0) {
+            unsigned best = 0;
+            for (unsigned i = 1; i < cols; i++) {
+                if (logits[i] > logits[best]) best = i;
+            }
+            *output = (int)best;
+        }
+        return;
+    }
+
+    unsigned limit = topK == 0 ? cols : (topK < cols ? topK : cols);
+    unsigned int randomValue = (unsigned int)seed ^ (unsigned int)counter;
+    randomValue ^= randomValue >> 16;
+    randomValue *= 0x7feb352dU;
+    randomValue ^= randomValue >> 15;
+    randomValue *= 0x846ca68bU;
+    randomValue ^= randomValue >> 16;
+    float target = ((float)randomValue + 1.0f) * (1.0f / 4294967297.0f);
+
+    if (topP >= 1.0f && topK == 0) {
+        if (tid == 0) {
+            float targetWeight = target * sum;
+            float cumulativeWeight = 0.0f;
+            for (unsigned i = 0; i < cols; i++) {
+                cumulativeWeight += weights[i];
+                if (targetWeight < cumulativeWeight) {
+                    *output = (int)i;
+                    return;
+                }
+            }
+            *output = (int)(cols - 1);
+        }
+        return;
+    }
+
+    if (tid == 0) {
+        float cumulative = 0.0f;
+        unsigned selectedCount = 0;
+
+        while (selectedCount < limit) {
+            float bestWeight = -1.0f;
+            unsigned bestIndex = 0;
+
+            for (unsigned i = 0; i < cols; i++) {
+                bool alreadySelected = false;
+                for (unsigned j = 0; j < selectedCount; j++) {
+                    if ((unsigned)selected[j] == i) {
+                        alreadySelected = true;
+                        break;
+                    }
+                }
+                if (alreadySelected) continue;
+
+                float weight = weights[i];
+                if (weight > bestWeight ||
+                        (weight == bestWeight && i < bestIndex)) {
+                    bestWeight = weight;
+                    bestIndex = i;
+                }
+            }
+
+            selected[selectedCount++] = (int)bestIndex;
+            cumulative += bestWeight / sum;
+
+            if (cumulative >= topP) break;
+        }
+
+        float sampleTarget = target * cumulative;
+        float probabilitySum = 0.0f;
+        for (unsigned i = 0; i < selectedCount; i++) {
+            unsigned index = (unsigned)selected[i];
+            probabilitySum += weights[index] / sum;
+            if (sampleTarget < probabilitySum) {
+                *output = (int)index;
+                return;
+            }
+        }
+        *output = selected[selectedCount - 1];
+    }
+}
+
+extern "C" __global__ void fused_cached_attention(
+    unsigned cacheLength,
+    unsigned headSize,
+    float scale,
+    const float* query,
+    const float* keys,
+    const float* values,
+    float* output,
+    unsigned outputOffset
+){
+    __shared__ float reduction[256];
+    unsigned tid = threadIdx.x;
+
+    float localMax = -INFINITY;
+    for (unsigned i = tid; i < cacheLength; i += blockDim.x) {
+        float dot = 0.0f;
+        for (unsigned d = 0; d < headSize; d++) {
+            dot += query[d] * keys[i * headSize + d];
+        }
+        localMax = fmaxf(localMax, dot * scale);
+    }
+    reduction[tid] = localMax;
+    __syncthreads();
+
+    for (unsigned stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            reduction[tid] = fmaxf(reduction[tid], reduction[tid + stride]);
+        }
+        __syncthreads();
+    }
+
+    float maxScore = reduction[0];
+    float localSum = 0.0f;
+    for (unsigned i = tid; i < cacheLength; i += blockDim.x) {
+        float dot = 0.0f;
+        for (unsigned d = 0; d < headSize; d++) {
+            dot += query[d] * keys[i * headSize + d];
+        }
+        localSum += exp2f((dot * scale - maxScore) * 1.4426950216293335f);
+    }
+    reduction[tid] = localSum;
+    __syncthreads();
+
+    for (unsigned stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            reduction[tid] += reduction[tid + stride];
+        }
+        __syncthreads();
+    }
+
+    float sum = reduction[0];
+    for (unsigned d = tid; d < headSize; d += blockDim.x) {
+        float weighted = 0.0f;
+        for (unsigned i = 0; i < cacheLength; i++) {
+            float dot = 0.0f;
+            for (unsigned k = 0; k < headSize; k++) {
+                dot += query[k] * keys[i * headSize + k];
+            }
+            float weight = exp2f((dot * scale - maxScore) * 1.4426950216293335f) / sum;
+            weighted += weight * values[i * headSize + d];
+        }
+        output[outputOffset + d] = weighted;
+    }
+}
+
 extern "C" __global__ void argmax_rows(unsigned rows,unsigned cols,const float* in,int* out){
     unsigned r=blockIdx.x*blockDim.x+threadIdx.x; if(r>=rows)return;
     const float* p=in+r*cols; float best=p[0]; unsigned idx=0;

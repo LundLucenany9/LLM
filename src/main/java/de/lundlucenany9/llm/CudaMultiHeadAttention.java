@@ -16,9 +16,7 @@ public final class CudaMultiHeadAttention implements AutoCloseable {
     private CudaTensor[] cachedQueries;
     private CudaTensor[] cachedProjectedKeys;
     private CudaTensor[] cachedProjectedValues;
-    private CudaTensor[] cachedHeadOutputs;
     private CudaTensor cachedConcatenated;
-    private CudaTensor cachedScores;
     private int cacheMaxSequenceLength;
     private boolean cacheActive;
     private boolean closed;
@@ -133,16 +131,13 @@ public final class CudaMultiHeadAttention implements AutoCloseable {
         cachedQueries = new CudaTensor[numHeads];
         cachedProjectedKeys = new CudaTensor[numHeads];
         cachedProjectedValues = new CudaTensor[numHeads];
-        cachedHeadOutputs = new CudaTensor[numHeads];
         cachedConcatenated = CudaTensor.allocate(1, embeddingSize);
-        cachedScores = CudaTensor.allocate(1, maxSequenceLength);
         for (int head = 0; head < numHeads; head++) {
             cachedKeys[head] = CudaTensor.allocate(maxSequenceLength, headSize);
             cachedValues[head] = CudaTensor.allocate(maxSequenceLength, headSize);
             cachedQueries[head] = CudaTensor.allocate(1, headSize);
             cachedProjectedKeys[head] = CudaTensor.allocate(1, headSize);
             cachedProjectedValues[head] = CudaTensor.allocate(1, headSize);
-            cachedHeadOutputs[head] = CudaTensor.allocate(1, headSize);
             CudaKernels.zero(cachedKeys[head].rawDevicePointer(), cachedKeys[head].size());
             CudaKernels.zero(cachedValues[head].rawDevicePointer(), cachedValues[head].size());
         }
@@ -170,7 +165,6 @@ public final class CudaMultiHeadAttention implements AutoCloseable {
             throw new IllegalArgumentException("Output has incorrect shape");
         }
 
-        CudaKernels.zero(cachedConcatenated.rawDevicePointer(), cachedConcatenated.size());
         for (int head = 0; head < numHeads; head++) {
             queryProjections[head].forwardInto(input, cachedQueries[head]);
             keyProjections[head].forwardInto(input, cachedProjectedKeys[head]);
@@ -188,18 +182,15 @@ public final class CudaMultiHeadAttention implements AutoCloseable {
             );
 
             int cacheLength = position + 1;
-            CudaBlas.matmulRightPrefixInto(
-                    cachedQueries[head], cachedKeys[head], cacheLength, cachedScores
-            );
-            cachedScores.scaleInPlace(1.0f / (float) Math.sqrt(headSize));
-            CudaKernels.softmaxInPlace(cachedScores.rawDevicePointer(), 1, cacheLength);
-            CudaBlas.matmulLeftPrefixInto(
-                    cachedScores, cacheLength, cachedValues[head], cacheLength, cachedHeadOutputs[head]
-            );
-            CudaKernels.copyHead(
-                    cachedHeadOutputs[head].rawDevicePointer(),
+            CudaKernels.fusedCachedAttention(
+                    cachedQueries[head].rawDevicePointer(),
+                    cachedKeys[head].rawDevicePointer(),
+                    cachedValues[head].rawDevicePointer(),
                     cachedConcatenated.rawDevicePointer(),
-                    1, headSize, embeddingSize, head * headSize
+                    cacheLength,
+                    headSize,
+                    head * headSize,
+                    1.0f / (float) Math.sqrt(headSize)
             );
         }
 
@@ -217,8 +208,7 @@ public final class CudaMultiHeadAttention implements AutoCloseable {
         if (position < 0 || position >= cacheMaxSequenceLength) {
             throw new IllegalArgumentException("Generation position is outside the cache");
         }
-        if (cachedConcatenated == null || cachedHeadOutputs == null
-                || cachedScores == null || cachedQueries == null
+        if (cachedConcatenated == null || cachedQueries == null
                 || cachedProjectedKeys == null || cachedProjectedValues == null) {
             throw new IllegalStateException("Generation cache workspaces are not initialized");
         }
@@ -245,23 +235,15 @@ public final class CudaMultiHeadAttention implements AutoCloseable {
         if (cachedProjectedValues != null) {
             for (CudaTensor tensor : cachedProjectedValues) if (tensor != null) tensor.close();
         }
-        if (cachedHeadOutputs != null) {
-            for (CudaTensor tensor : cachedHeadOutputs) if (tensor != null) tensor.close();
-        }
         if (cachedConcatenated != null) {
             cachedConcatenated.close();
-        }
-        if (cachedScores != null) {
-            cachedScores.close();
         }
         cachedKeys = null;
         cachedValues = null;
         cachedQueries = null;
         cachedProjectedKeys = null;
         cachedProjectedValues = null;
-        cachedHeadOutputs = null;
         cachedConcatenated = null;
-        cachedScores = null;
         cacheMaxSequenceLength = 0;
         cacheActive = false;
     }

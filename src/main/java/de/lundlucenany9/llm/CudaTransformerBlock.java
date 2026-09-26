@@ -67,6 +67,16 @@ public final class CudaTransformerBlock implements AutoCloseable {
 
     public CudaTensor forwardWithCache(CudaTensor input, int position) { return forwardWithCacheOptimized(input, position); }
 
+    void forwardWithCacheInto(CudaTensor input, int position) {
+        forwardWithCacheOptimizedInPlace(input, position);
+    }
+
+    CudaTensor generationOutput() {
+        ensureOpen();
+        if (cachedAfterAttention == null) throw new IllegalStateException("Generation cache workspaces are not initialized");
+        return cachedAfterAttention;
+    }
+
     public CudaTensor forwardWithCacheLegacy(CudaTensor input, int position) {
         ensureOpen();
         validateInput(input);
@@ -84,6 +94,11 @@ public final class CudaTransformerBlock implements AutoCloseable {
     }
 
     public CudaTensor forwardWithCacheOptimized(CudaTensor input, int position) {
+        forwardWithCacheOptimizedInPlace(input, position);
+        return cachedAfterAttention.copy();
+    }
+
+    private void forwardWithCacheOptimizedInPlace(CudaTensor input, int position) {
         ensureOpen();
         validateInput(input);
         if (input.shape(0) != 1) throw new IllegalArgumentException("Cached transformer block requires exactly one input row");
@@ -95,7 +110,6 @@ public final class CudaTransformerBlock implements AutoCloseable {
         feedForwardNorm.forwardInto(cachedAfterAttention, cachedNormalizedAttention);
         feedForward.forwardInto(cachedNormalizedAttention, cachedFeedForwardOutput, cachedFeedForwardHidden, cachedFeedForwardActivated);
         cachedAfterAttention.addInPlace(cachedFeedForwardOutput);
-        return cachedAfterAttention.copy();
     }
 
     public CudaTensor backward(CudaTensor input, CudaTensor outputGradient) {

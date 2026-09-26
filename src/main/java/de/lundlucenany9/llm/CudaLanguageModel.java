@@ -8,6 +8,8 @@ public final class CudaLanguageModel implements AutoCloseable {
     private final int vocabularySize;
     private final int maxSequenceLength;
     private CudaTensor[] accumulatedParameterGradients;
+    private CudaTensor generationEmbedding;
+    private CudaTensor generationPositioned;
     private boolean closed;
 
     public CudaLanguageModel(
@@ -79,6 +81,8 @@ public final class CudaLanguageModel implements AutoCloseable {
         for (CudaTransformerBlock block : transformerBlocks) {
             block.startGenerationCache(maxSequenceLength);
         }
+        if (generationEmbedding == null) generationEmbedding = CudaTensor.allocate(1, embedding.getWeights().shape(1));
+        if (generationPositioned == null) generationPositioned = CudaTensor.allocate(1, embedding.getWeights().shape(1));
     }
 
     public CudaTensor forwardNextToken(int tokenId, int position) {
@@ -116,6 +120,10 @@ public final class CudaLanguageModel implements AutoCloseable {
         for (CudaTransformerBlock block : transformerBlocks) {
             block.clearGenerationCache();
         }
+        if (generationEmbedding != null) generationEmbedding.close();
+        if (generationPositioned != null) generationPositioned.close();
+        generationEmbedding = null;
+        generationPositioned = null;
     }
 
     CudaTensor forwardNextTokenDevice(jcuda.driver.CUdeviceptr tokenId, int position) {
@@ -143,24 +151,17 @@ public final class CudaLanguageModel implements AutoCloseable {
             throw new IllegalArgumentException("Logits output has incorrect shape");
         }
 
-        CudaTensor hidden = embedding.forwardDevice(tokenId, 1);
-        try {
-            CudaTensor positioned = positionalEncoding.forwardAt(hidden, position);
-            hidden.close();
-            hidden = positioned;
-
-            for (CudaTransformerBlock block : transformerBlocks) {
-                CudaTensor next = block.forwardWithCache(hidden, position);
-                hidden.close();
-                hidden = next;
-            }
-
-            languageModelHead.forwardInto(hidden, logits);
-            hidden.close();
-        } catch (RuntimeException | Error e) {
-            hidden.close();
-            throw e;
+        if (generationEmbedding == null || generationPositioned == null) {
+            throw new IllegalStateException("Generation cache is not initialized");
         }
+        embedding.forwardDeviceInto(tokenId, 1, generationEmbedding);
+        positionalEncoding.forwardAtInto(generationEmbedding, position, generationPositioned);
+        CudaTensor hidden = generationPositioned;
+        for (CudaTransformerBlock block : transformerBlocks) {
+            block.forwardWithCacheInto(hidden, position);
+            hidden = block.generationOutput();
+        }
+        languageModelHead.forwardInto(hidden, logits);
     }
 
     public CudaTensor backward(int[] tokenIds, CudaTensor outputGradient) {
@@ -325,6 +326,11 @@ public final class CudaLanguageModel implements AutoCloseable {
         for (CudaTransformerBlock transformerBlock : transformerBlocks) {
             transformerBlock.close();
         }
+
+        if (generationEmbedding != null) generationEmbedding.close();
+        if (generationPositioned != null) generationPositioned.close();
+        generationEmbedding = null;
+        generationPositioned = null;
 
         positionalEncoding.close();
         embedding.close();

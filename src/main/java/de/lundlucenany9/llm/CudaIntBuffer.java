@@ -41,6 +41,19 @@ final class CudaIntBuffer implements AutoCloseable {
         return values;
     }
 
+    void copyFromAt(int index, int value) {
+        ensureOpen();
+        if (index < 0 || index >= length) {
+            throw new IllegalArgumentException("Index outside buffer");
+        }
+        int[] singleValue = {value};
+        JCudaDriver.cuMemcpyHtoD(
+                pointer.withByteOffset((long) index * Integer.BYTES),
+                Pointer.to(singleValue),
+                Integer.BYTES
+        );
+    }
+
     CUdeviceptr pointer() {
         ensureOpen();
         return pointer;

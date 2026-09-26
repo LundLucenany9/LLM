@@ -42,14 +42,26 @@ public final class CudaPositionalEncoding implements AutoCloseable {
         if (cachedPositionEncoding == null) {
             cachedPositionEncoding = CudaTensor.allocate(1, embeddingSize);
         }
-        CudaKernels.copyRow(
-                encoding.rawDevicePointer(),
-                cachedPositionEncoding.rawDevicePointer(),
-                embeddingSize,
-                position,
-                0
-        );
-        return input.add(cachedPositionEncoding);
+        CudaTensor output = CudaTensor.allocate(1, embeddingSize);
+        forwardAtInto(input, position, output);
+        return output;
+    }
+
+    void forwardAtInto(CudaTensor input, int position, CudaTensor output) {
+        ensureOpen();
+        if (input == null || input.rank() != 2 || input.shape(0) != 1 || input.shape(1) != embeddingSize) {
+            throw new IllegalArgumentException("Input has incorrect shape");
+        }
+        if (position < 0 || position >= maxSequenceLength) {
+            throw new IllegalArgumentException("Position is outside the maximum sequence length");
+        }
+        if (output == null || !output.hasSameShape(input)) {
+            throw new IllegalArgumentException("Output has incorrect shape");
+        }
+        if (cachedPositionEncoding == null) cachedPositionEncoding = CudaTensor.allocate(1, embeddingSize);
+        CudaKernels.copyRow(encoding.rawDevicePointer(), cachedPositionEncoding.rawDevicePointer(), embeddingSize, position, 0);
+        output.copyFrom(input);
+        output.addInPlace(cachedPositionEncoding);
     }
 
     public CudaTensor backward(CudaTensor input) {

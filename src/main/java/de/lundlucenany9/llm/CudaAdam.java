@@ -77,6 +77,34 @@ public final class CudaAdam implements CudaOptimizer {
         }
     }
 
+    float getLearningRate() { return learningRate; }
+    float getBeta1() { return beta1; }
+    float getBeta2() { return beta2; }
+    float getEpsilon() { return epsilon; }
+    int getStep() { return step; }
+
+    CudaTensor[] getFirstMoments() {
+        return firstMoments == null ? null : firstMoments.clone();
+    }
+
+    CudaTensor[] getSecondMoments() {
+        return secondMoments == null ? null : secondMoments.clone();
+    }
+
+    void restoreState(int step, CudaTensor[] firstMoments, CudaTensor[] secondMoments) {
+        if (step < 0) throw new IllegalArgumentException("Step must not be negative");
+        if (firstMoments == null || secondMoments == null
+                || firstMoments.length != secondMoments.length) {
+            throw new IllegalArgumentException("Invalid Adam state");
+        }
+        if (this.firstMoments != null || this.secondMoments != null) {
+            throw new IllegalStateException("Adam state has already been initialized");
+        }
+        this.step = step;
+        this.firstMoments = firstMoments.clone();
+        this.secondMoments = secondMoments.clone();
+    }
+
     @Override
     public void close() {
         if (closed) {

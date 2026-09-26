@@ -35,14 +35,21 @@ public final class CudaEmbedding implements AutoCloseable {
     }
 
     CudaTensor forwardDevice(CUdeviceptr tokenIds, int length) {
+        CudaTensor output = CudaTensor.allocate(length, embeddingSize);
+        forwardDeviceInto(tokenIds, length, output);
+        return output;
+    }
+
+    void forwardDeviceInto(CUdeviceptr tokenIds, int length, CudaTensor output) {
         ensureOpen();
         requireWeights();
         if (tokenIds == null || length <= 0) {
             throw new IllegalArgumentException("Token IDs must be a non-empty device buffer");
         }
-        CudaTensor output = CudaTensor.allocate(length, embeddingSize);
+        if (output == null || output.rank() != 2 || output.shape(0) != length || output.shape(1) != embeddingSize) {
+            throw new IllegalArgumentException("Output has incorrect shape");
+        }
         CudaKernels.embeddingGather(tokenIds, weights.rawDevicePointer(), output.rawDevicePointer(), length, embeddingSize);
-        return output;
     }
 
     public CudaTensor backward(int[] tokenIds, CudaTensor outputGradient) {

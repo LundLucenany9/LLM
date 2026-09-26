@@ -10,7 +10,9 @@ import java.io.InputStream;
 
 final class CudaKernels {
     private static CUmodule module;
-    private static CUfunction argmaxFunction, transposeFunction, softmaxFunction, softmaxBackwardFunction;
+    private static boolean asynchronous;
+    private static CUfunction argmaxFunction, transposeFunction, softmaxFunction, softmaxBackwardFunction, fusedCachedAttentionFunction;
+    private static CUfunction sampleLogitsFunction;
     private static CUfunction addBiasFunction, sumColumnsFunction, sumRowsFunction, copyHeadFunction, extractHeadFunction;
     private static CUfunction scaleFunction, binaryFunction, unaryFunction, geluForwardFunction, geluBackwardFunction;
     private static CUfunction zeroFunction, embeddingGatherFunction, embeddingScatterAddFunction, copyRowsFunction, copyRowFunction;
@@ -29,6 +31,58 @@ final class CudaKernels {
             return result.toArray()[0];
         }
     }
+
+    static synchronized void sampleLogits(
+            CUdeviceptr logits,
+            CUdeviceptr weights,
+            CUdeviceptr selected,
+            CUdeviceptr output,
+            int columns,
+            float temperature,
+            int topK,
+            float topP,
+            long seed,
+            long counter
+    ) {
+        ensureLoaded();
+        launchOne(
+                sampleLogitsFunction,
+                Pointer.to(new int[]{columns}),
+                Pointer.to(new float[]{temperature}),
+                Pointer.to(new int[]{topK}),
+                Pointer.to(new float[]{topP}),
+                Pointer.to(new long[]{seed}),
+                Pointer.to(new long[]{counter}),
+                Pointer.to(logits),
+                Pointer.to(weights),
+                Pointer.to(selected),
+                Pointer.to(output)
+        );
+    }
+    static synchronized void fusedCachedAttention(
+            CUdeviceptr query,
+            CUdeviceptr keys,
+            CUdeviceptr values,
+            CUdeviceptr output,
+            int cacheLength,
+            int headSize,
+            int outputOffset,
+            float scale
+    ) {
+        ensureLoaded();
+        launchSingleBlock(
+                fusedCachedAttentionFunction,
+                Pointer.to(new int[]{cacheLength}),
+                Pointer.to(new int[]{headSize}),
+                Pointer.to(new float[]{scale}),
+                Pointer.to(query),
+                Pointer.to(keys),
+                Pointer.to(values),
+                Pointer.to(output),
+                Pointer.to(new int[]{outputOffset})
+        );
+    }
+
     static synchronized void transpose(CUdeviceptr input, CUdeviceptr output, int rows, int columns) {
         ensureLoaded(); launch(transposeFunction, rows * columns, Pointer.to(new int[]{rows}), Pointer.to(new int[]{columns}), Pointer.to(input), Pointer.to(output));
     }
@@ -109,11 +163,52 @@ final class CudaKernels {
     private static void unary(CUdeviceptr data, int n, int operation) {
         ensureLoaded(); launch(unaryFunction, n, Pointer.to(new int[]{n}), Pointer.to(data), Pointer.to(new int[]{operation}));
     }
+    static synchronized boolean isAsynchronousExecution() {
+        return asynchronous;
+    }
+
+    static synchronized void beginAsynchronousExecution() {
+        if (asynchronous) {
+            throw new IllegalStateException("CUDA asynchronous execution is already active");
+        }
+        CudaContext.get();
+        asynchronous = true;
+    }
+
+    static synchronized void endAsynchronousExecution() {
+        if (!asynchronous) {
+            return;
+        }
+        try {
+            JCudaDriver.cuCtxSynchronize();
+        } finally {
+            asynchronous = false;
+        }
+    }
+
+    private static void launchOne(CUfunction function, Pointer... parameters) {
+        CudaContext.get();
+        JCudaDriver.cuLaunchKernel(function, 1, 1, 1, 256, 1, 1, 0, null, Pointer.to(parameters), null);
+        if (!asynchronous) {
+            JCudaDriver.cuCtxSynchronize();
+        }
+    }
+
     private static void launch(CUfunction function, int n, Pointer... parameters) {
         CudaContext.get();
         int blockSize = 256, gridSize = (n + blockSize - 1) / blockSize;
         JCudaDriver.cuLaunchKernel(function, gridSize, 1, 1, blockSize, 1, 1, 0, null, Pointer.to(parameters), null);
-        JCudaDriver.cuCtxSynchronize();
+        if (!asynchronous) {
+            JCudaDriver.cuCtxSynchronize();
+        }
+    }
+
+    private static void launchSingleBlock(CUfunction function, Pointer... parameters) {
+        CudaContext.get();
+        JCudaDriver.cuLaunchKernel(function, 1, 1, 1, 256, 1, 1, 0, null, Pointer.to(parameters), null);
+        if (!asynchronous) {
+            JCudaDriver.cuCtxSynchronize();
+        }
     }
     private static void ensureLoaded() {
         if (module != null) return;
@@ -127,7 +222,9 @@ final class CudaKernels {
         }
         module = new CUmodule();
         JCudaDriver.cuModuleLoadData(module, cubin);
+        sampleLogitsFunction = getFunction("sample_logits");
         argmaxFunction = getFunction("argmax_rows");
+        fusedCachedAttentionFunction = getFunction("fused_cached_attention");
         transposeFunction = getFunction("transpose");
         softmaxFunction = getFunction("softmax_rows");
         softmaxBackwardFunction = getFunction("softmax_backward");

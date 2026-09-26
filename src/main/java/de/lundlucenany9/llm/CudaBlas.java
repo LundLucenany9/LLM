@@ -52,7 +52,9 @@ final class CudaBlas {
                 columns
         );
 
-        JCudaDriver.cuCtxSynchronize();
+        if (!CudaKernels.isAsynchronousExecution()) {
+            JCudaDriver.cuCtxSynchronize();
+        }
         return result;
     }
 
@@ -85,7 +87,9 @@ final class CudaBlas {
                 result.rawDevicePointer(),
                 columns
         );
-        JCudaDriver.cuCtxSynchronize();
+        if (!CudaKernels.isAsynchronousExecution()) {
+            JCudaDriver.cuCtxSynchronize();
+        }
     }
 
     static synchronized void matmulRightPrefixInto(CudaTensor left, CudaTensor right, int rightRows, CudaTensor result) {
@@ -124,7 +128,9 @@ final class CudaBlas {
                 result.rawDevicePointer(),
                 result.shape(1)
         );
-        JCudaDriver.cuCtxSynchronize();
+        if (!CudaKernels.isAsynchronousExecution()) {
+            JCudaDriver.cuCtxSynchronize();
+        }
     }
 
     static synchronized CudaTensor matmulRightPrefix(CudaTensor left, CudaTensor right, int rightRows) {
@@ -164,7 +170,9 @@ final class CudaBlas {
                 result.rawDevicePointer(),
                 rightRows
         );
-        JCudaDriver.cuCtxSynchronize();
+        if (!CudaKernels.isAsynchronousExecution()) {
+            JCudaDriver.cuCtxSynchronize();
+        }
         return result;
     }
 
@@ -207,7 +215,9 @@ final class CudaBlas {
                 result.rawDevicePointer(),
                 columns
         );
-        JCudaDriver.cuCtxSynchronize();
+        if (!CudaKernels.isAsynchronousExecution()) {
+            JCudaDriver.cuCtxSynchronize();
+        }
     }
 
     static synchronized CudaTensor matmulLeftPrefix(CudaTensor left, CudaTensor right, int rightRows) {
@@ -252,7 +262,9 @@ final class CudaBlas {
                 result.rawDevicePointer(),
                 columns
         );
-        JCudaDriver.cuCtxSynchronize();
+        if (!CudaKernels.isAsynchronousExecution()) {
+            JCudaDriver.cuCtxSynchronize();
+        }
         return result;
     }
 
